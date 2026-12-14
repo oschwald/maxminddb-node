@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { Worker } = require('node:worker_threads');
@@ -29,6 +30,7 @@ const malformedDatabases = [
   'libmaxminddb/libmaxminddb-offset-integer-overflow.mmdb',
   'libmaxminddb/libmaxminddb-oversized-array.mmdb',
   'libmaxminddb/libmaxminddb-oversized-map.mmdb',
+  'libmaxminddb/libmaxminddb-repeated-description-key.mmdb',
   'maxminddb-golang/cyclic-data-structure.mmdb',
   'maxminddb-golang/invalid-bytes-length.mmdb',
   'maxminddb-golang/invalid-data-record-offset.mmdb',
@@ -46,6 +48,101 @@ function lookupMalformedDatabase(reader) {
     Array.from(reader.networks());
   } finally {
     reader.close();
+  }
+}
+
+// Minimal MMDB writer for corrupt databases that are easier to build than to
+// patch: an IPv4 tree with 24-bit records and the given data section.
+function encodeControl(type, size, payload = Buffer.alloc(0)) {
+  assert(size < 29);
+  const control =
+    type <= 7
+      ? Buffer.from([(type << 5) | size])
+      : Buffer.from([size, type - 7]);
+  return Buffer.concat([control, payload]);
+}
+
+function encodeString(value) {
+  const bytes = Buffer.from(value);
+  return encodeControl(2, bytes.length, bytes);
+}
+
+function encodeUint(type, value) {
+  const bytes = [];
+  for (let rest = value; rest > 0; rest = Math.floor(rest / 256)) {
+    bytes.unshift(rest % 256);
+  }
+  return encodeControl(type, bytes.length, Buffer.from(bytes));
+}
+
+function encodeMap(entries) {
+  return Buffer.concat([
+    encodeControl(7, entries.length),
+    ...entries.flatMap(([key, value]) => [encodeString(key), value]),
+  ]);
+}
+
+function buildDatabase(nodes, data) {
+  const nodeCount = nodes.length;
+  const tree = Buffer.concat(
+    nodes.flat().map((record) => {
+      const bytes = Buffer.alloc(3);
+      bytes.writeUIntBE(record, 0, 3);
+      return bytes;
+    })
+  );
+  const metadata = encodeMap([
+    ['node_count', encodeUint(6, nodeCount)],
+    ['record_size', encodeUint(5, 24)],
+    ['ip_version', encodeUint(5, 4)],
+    ['database_type', encodeString('Test')],
+    ['languages', Buffer.concat([encodeControl(11, 1), encodeString('en')])],
+    ['binary_format_major_version', encodeUint(5, 2)],
+    ['binary_format_minor_version', encodeUint(5, 0)],
+    ['build_epoch', encodeUint(9, 1)],
+    ['description', encodeMap([['en', encodeString('Test')]])],
+  ]);
+  return Buffer.concat([
+    tree,
+    Buffer.alloc(16),
+    data,
+    Buffer.from('\xab\xcd\xefMaxMind.com', 'latin1'),
+    metadata,
+  ]);
+}
+
+const goodRecord = encodeMap([['a', encodeString('b')]]);
+
+// One node: 0.0.0.0/1 holds `record` and 128.0.0.0/1 holds goodRecord.
+function buildDatabaseWithRecord(record) {
+  const dataPointer = (offset) => 1 + 16 + offset;
+  return buildDatabase(
+    [[dataPointer(goodRecord.length), dataPointer(0)]],
+    Buffer.concat([goodRecord, record])
+  );
+}
+
+// Runs check against a buffer reader and an mmap reader of the database.
+async function withBufferAndMmapReaders(database, check) {
+  const bufferReader = new maxmind.Reader(database);
+  try {
+    check(bufferReader);
+  } finally {
+    bufferReader.close();
+  }
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'maxminddb-node-'));
+  try {
+    const file = path.join(dir, 'test.mmdb');
+    fs.writeFileSync(file, database);
+    const mmapReader = await maxmind.open(file, { mode: maxmind.MODE_MMAP });
+    try {
+      check(mmapReader);
+    } finally {
+      mmapReader.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -274,6 +371,71 @@ for (const mode of modes) {
     }
   });
 }
+
+test('databases without the optional languages metadata key open', () => {
+  const database = fs.readFileSync(path.join(dataDir, 'GeoIP2-City-Test.mmdb'));
+  const metadataStart = database.lastIndexOf(
+    Buffer.from('\xab\xcd\xefMaxMind.com', 'latin1')
+  );
+  assert(metadataStart > 0);
+  const languagesKey = database.indexOf(
+    Buffer.from('languages'),
+    metadataStart
+  );
+  assert(languagesKey > metadataStart);
+  // Rename the key so the metadata map keeps its size but has no languages.
+  database.write('xanguages', languagesKey);
+
+  const reader = new maxmind.Reader(database);
+  try {
+    assert.deepEqual(reader.metadata.languages, []);
+    assert.equal(reader.metadata.databaseType, 'GeoIP2-City');
+    assert.equal(reader.get('81.2.69.142').city.names.en, 'London');
+  } finally {
+    reader.close();
+  }
+});
+
+test('a search tree deeper than the address raises a database error', async () => {
+  // A 33-node left spine: 0.0.0.0 uses all 32 bits without reaching a record.
+  const nodeCount = 33;
+  const goodPointer = nodeCount + 16;
+  const nodes = [];
+  for (let node = 0; node < nodeCount; node += 1) {
+    nodes.push([node < nodeCount - 1 ? node + 1 : 0, goodPointer]);
+  }
+  await withBufferAndMmapReaders(
+    buildDatabase(nodes, goodRecord),
+    (reader) => {
+      assert.deepEqual(reader.get('128.0.0.1'), { a: 'b' });
+      assert.throws(() => reader.get('0.0.0.0'), badDataError);
+      assert.throws(
+        () => reader.getMany(['128.0.0.1', '0.0.0.0']),
+        badDataError
+      );
+    }
+  );
+});
+
+test('map keys stored as bytes raise a database error', async () => {
+  const record = Buffer.concat([
+    encodeControl(7, 1),
+    encodeControl(4, 1, Buffer.from('k')),
+    encodeString('v'),
+  ]);
+  await withBufferAndMmapReaders(buildDatabaseWithRecord(record), (reader) => {
+    assert.deepEqual(reader.get('128.0.0.1'), { a: 'b' });
+    assert.throws(() => reader.get('1.1.1.1'), badDataError);
+  });
+});
+
+test('an extended type byte of zero raises a database error', async () => {
+  const record = Buffer.from([0x00, 0x00]);
+  await withBufferAndMmapReaders(buildDatabaseWithRecord(record), (reader) => {
+    assert.deepEqual(reader.get('128.0.0.1'), { a: 'b' });
+    assert.throws(() => reader.get('1.1.1.1'), badDataError);
+  });
+});
 
 test('overflowing extended data types raise a database error', () => {
   const source = fs.readFileSync(

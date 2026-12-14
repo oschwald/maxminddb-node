@@ -21,6 +21,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and network page reads now release temporary JavaScript handles as they go
   instead of holding them until the call returns, which makes large uncached
   batches faster and lowers their memory use.
+- Updated the `maxminddb` crate to 0.34.0. It rejects some corrupt databases
+  that 0.33.0 read, so these now raise the bad-data error:
+  - Opening a database whose metadata `description` map repeats a language
+    key. Previously the last description was kept.
+  - Looking up an address whose search uses every address bit without
+    reaching a record, which means the search tree is corrupt. Previously the
+    lookup returned `null`. `getMany()` now throws for the whole call when one
+    of its addresses does this, instead of returning `null` for that entry.
+  - Reading a record with a map key stored as bytes. Previously the key was
+    decoded as a string.
+  - Reading a value whose extended type byte is 0. Previously it was decoded
+    as an empty object.
 - Corrected the README, which said `getMany()` was significantly faster than
   calling `get()` in a loop. Batch path lookups are faster than their loops;
   `getMany()` is not.
@@ -60,6 +72,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   directory now reports `EISDIR` in every mode. A watched reload that finds the
   file missing also sets `code: 'ENOENT'` and `path` on `lastReloadError`,
   which is now typed as `NodeJS.ErrnoException`.
+- Databases that omit the optional `languages` metadata key now open, with an
+  empty `metadata.languages` array. Previously they failed with the bad-data
+  error.
 
 ## [0.5.0] - 2026-11-21
 
