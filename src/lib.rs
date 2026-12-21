@@ -41,7 +41,7 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex, PoisonError,
+        Arc, Mutex, PoisonError,
     },
 };
 
@@ -64,9 +64,13 @@ static READ_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 // Held across taking a sequence number and opening the file, so sequence
 // order matches the order in which files are opened, and therefore which
-// version of an atomically replaced file each reader sees. Only the open
+// version of an atomically replaced file each reload sees. Only the open
 // itself runs under the lock; reading and mapping the file do not.
-static OPEN_LOCK: Mutex<()> = Mutex::new(());
+//
+// Each reader has its own lock, which its replacements inherit. Only reloads
+// of one reader are compared, and an open can block for a long time (a named
+// pipe, a hung network mount), so it must not hold up other readers.
+type OpenLock = Arc<Mutex<()>>;
 
 fn next_read_sequence() -> u64 {
     READ_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1
@@ -77,8 +81,8 @@ fn next_read_sequence() -> u64 {
 type ReadResult<T> = std::result::Result<(T, u64), ReadFailure>;
 type ReadFailure = (OpenError, Option<u64>);
 
-fn open_file_with_sequence(path: &str) -> ReadResult<File> {
-    let _guard = OPEN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+fn open_file_with_sequence(path: &str, open_lock: &OpenLock) -> ReadResult<File> {
+    let _guard = open_lock.lock().unwrap_or_else(PoisonError::into_inner);
     let read_sequence = next_read_sequence();
     let file = File::open(Path::new(path))
         .map_err(|error| (open_file_error(&error, path).into(), Some(read_sequence)))?;
@@ -190,6 +194,7 @@ pub struct OpenReaderTask {
     path: String,
     mode: String,
     cache_capacity: Option<u32>,
+    open_lock: OpenLock,
     failed_read_sequence: Option<u64>,
     // A file error found off the JS thread; `reject` turns it into a JS error
     // with `code`, `syscall` and `path` set.
@@ -203,7 +208,7 @@ impl Task for OpenReaderTask {
     type JsValue = NativeReader;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        match open_source(&self.path, Some(&self.mode)) {
+        match open_source(&self.path, Some(&self.mode), &self.open_lock) {
             Ok((source, read_sequence)) => Ok(OpenReaderOutput(source, read_sequence)),
             Err((error, read_sequence)) => {
                 self.failed_read_sequence = read_sequence;
@@ -220,7 +225,13 @@ impl Task for OpenReaderTask {
     }
 
     fn resolve(&mut self, env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(create_reader(&env, output.0, output.1, self.cache_capacity))
+        Ok(create_reader(
+            &env,
+            output.0,
+            output.1,
+            self.cache_capacity,
+            self.open_lock.clone(),
+        ))
     }
 
     fn reject(&mut self, env: Env, error: napi::Error) -> Result<Self::JsValue> {
@@ -329,6 +340,7 @@ impl ReaderSource {
 #[napi(js_name = "NativeReader", custom_finalize)]
 pub struct NativeReader {
     state: RefCell<NativeReaderState>,
+    open_lock: OpenLock,
 }
 
 struct NativeReaderState {
@@ -396,7 +408,13 @@ impl NativeReader {
     pub fn new(env: Env, database: Buffer, cache_capacity: Option<u32>) -> Result<Self> {
         let read_sequence = next_read_sequence();
         let source = memory_source(database.as_ref().to_vec())?;
-        Ok(create_reader(&env, source, read_sequence, cache_capacity))
+        Ok(create_reader(
+            &env,
+            source,
+            read_sequence,
+            cache_capacity,
+            OpenLock::default(),
+        ))
     }
 
     #[napi]
@@ -415,9 +433,21 @@ impl NativeReader {
         if self.state()?.reader.is_none() {
             return Err(invalid_arg(ERR_CLOSED_DB));
         }
-        let (new_reader, read_sequence) = open_source(&path, mode.as_deref())
+        let (new_reader, read_sequence) = open_source(&path, mode.as_deref(), &self.open_lock)
             .map_err(|failure| read_failure_error(env, failure))?;
         self.replace_reader(env, new_reader, read_sequence)
+    }
+
+    /// Opens a replacement for this reader on a worker thread. It shares this
+    /// reader's open lock, so their read sequences can be compared.
+    #[napi(js_name = "openReplacementAsync")]
+    pub fn open_replacement_async(
+        &self,
+        path: String,
+        mode: String,
+        cache_capacity: Option<u32>,
+    ) -> AsyncTask<OpenReaderTask> {
+        open_reader_task(path, mode, cache_capacity, self.open_lock.clone())
     }
 
     #[napi(getter)]
@@ -846,8 +876,11 @@ pub fn open_reader(
     mode: Option<String>,
     cache_capacity: Option<u32>,
 ) -> Result<NativeReader> {
-    open_source(&path, mode.as_deref())
-        .map(|(source, read_sequence)| create_reader(&env, source, read_sequence, cache_capacity))
+    let open_lock = OpenLock::default();
+    open_source(&path, mode.as_deref(), &open_lock)
+        .map(|(source, read_sequence)| {
+            create_reader(&env, source, read_sequence, cache_capacity, open_lock)
+        })
         .map_err(|(error, _)| read_failure_error(&env, (error, None)))
 }
 
@@ -857,10 +890,20 @@ pub fn open_reader_async(
     mode: String,
     cache_capacity: Option<u32>,
 ) -> AsyncTask<OpenReaderTask> {
+    open_reader_task(path, mode, cache_capacity, OpenLock::default())
+}
+
+fn open_reader_task(
+    path: String,
+    mode: String,
+    cache_capacity: Option<u32>,
+    open_lock: OpenLock,
+) -> AsyncTask<OpenReaderTask> {
     AsyncTask::new(OpenReaderTask {
         path,
         mode,
         cache_capacity,
+        open_lock,
         failed_read_sequence: None,
         file_error: None,
     })
@@ -883,6 +926,7 @@ fn create_reader(
     source: ReaderSource,
     read_sequence: u64,
     cache_capacity: Option<u32>,
+    open_lock: OpenLock,
 ) -> NativeReader {
     let ip_version = source.metadata().ip_version;
     let cache = cache_capacity
@@ -899,10 +943,11 @@ fn create_reader(
     };
     NativeReader {
         state: RefCell::new(state),
+        open_lock,
     }
 }
 
-fn open_source(path: &str, mode: Option<&str>) -> ReadResult<ReaderSource> {
+fn open_source(path: &str, mode: Option<&str>, open_lock: &OpenLock) -> ReadResult<ReaderSource> {
     let mode = mode.unwrap_or("mmap");
     if !matches!(mode, "auto" | "mmap" | "memory" | "buffer") {
         return Err((
@@ -910,7 +955,7 @@ fn open_source(path: &str, mode: Option<&str>) -> ReadResult<ReaderSource> {
             None,
         ));
     }
-    let (file, read_sequence) = open_file_with_sequence(path)?;
+    let (file, read_sequence) = open_file_with_sequence(path, open_lock)?;
     let source = read_database(file, path, matches!(mode, "auto" | "mmap"))
         .map_err(|error| (error, Some(read_sequence)))?;
     Ok((source, read_sequence))
