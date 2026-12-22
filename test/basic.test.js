@@ -942,6 +942,7 @@ function holdReplacementOpens(reader) {
       release = resolve;
     });
     held.push({ opened, release });
+    held.onOpen?.();
     return opened.then(
       async (value) => {
         await gate;
@@ -969,12 +970,34 @@ function deferReplacementReads(reader) {
   return deferred;
 }
 
-async function waitForHeldOpens(held, count) {
-  for (let attempt = 0; held.length < count; attempt += 1) {
-    if (attempt >= 1000) {
-      throw new Error(`expected ${count} replacement opens, saw ${held.length}`);
-    }
-    await new Promise((resolve) => setImmediate(resolve));
+// Waits for an event, because a watched reload first checks the file on the
+// libuv thread pool, which can be slow under load. waitForFile() unrefs its
+// retry timers, so the timeout also keeps the event loop alive for a retry.
+async function waitForHeldOpens(held, count, reload) {
+  const opened = new Promise((resolve) => {
+    held.onOpen = () => {
+      if (held.length >= count) {
+        resolve();
+      }
+    };
+    held.onOpen();
+  });
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`timed out waiting for ${count} opens`)),
+      30_000
+    );
+  });
+  try {
+    await Promise.race([opened, reload, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (held.length < count) {
+    throw new Error(
+      `reload settled after ${held.length} replacement opens, expected ${count}`
+    );
   }
 }
 
@@ -1227,7 +1250,7 @@ test('discards an older reloadAsync after a newer watched reload', async () => {
         hookCalls += 1;
       }
     );
-    await waitForHeldOpens(held, 2);
+    await waitForHeldOpens(held, 2, watched);
     await held[1].opened;
     held[1].release();
     await watched;
@@ -1259,7 +1282,7 @@ test('discards an older watched reload after a newer reload', async () => {
         hookCalls += 1;
       }
     );
-    await waitForHeldOpens(held, 1);
+    await waitForHeldOpens(held, 1, watched);
     const stale = await held[0].opened;
 
     reader._filepath = countryPath;
