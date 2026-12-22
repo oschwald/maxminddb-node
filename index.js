@@ -591,7 +591,11 @@ class Reader {
   }
 
   _openReplacementAsync(filepath, mode) {
-    return native.openReaderAsync(filepath, mode, this._cacheCapacity);
+    return this._reader.openReplacementAsync(
+      filepath,
+      mode,
+      this._cacheCapacity
+    );
   }
 
   _replaceNativeReader(replacement) {
