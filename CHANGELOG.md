@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and network page reads now release temporary JavaScript handles as they go
   instead of holding them until the call returns, which makes large uncached
   batches faster and lowers their memory use.
-- Updated the `maxminddb` crate to 0.34.0. It rejects some corrupt databases
+- Updated the `maxminddb` crate to 0.34.1. It rejects some corrupt databases
   that 0.33.0 read, so these now raise the bad-data error:
   - Opening a database whose metadata `description` map repeats a language
     key. Previously the last description was kept.
@@ -75,6 +75,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Databases that omit the optional `languages` metadata key now open, with an
   empty `metadata.languages` array. Previously they failed with the bad-data
   error.
+- A small corrupt database can no longer block the event loop without end in
+  `networks()`, `within()`, `networksPath()`, `withinPath()`, `networkPages()`,
+  or `withinPages()`. An iterator now throws the bad-data error after it visits
+  128 search tree nodes for each node in the database, or 1,048,576 nodes if
+  that is larger. A valid database in which very many branches share nodes can
+  also reach this limit. One step on a corrupt database can still block for many
+  seconds.
 
 ## [0.5.0] - 2026-11-21
 

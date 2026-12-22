@@ -52,7 +52,7 @@ function lookupMalformedDatabase(reader) {
 }
 
 // Minimal MMDB writer for corrupt databases that are easier to build than to
-// patch: an IPv4 tree with 24-bit records and the given data section.
+// patch: a tree with 24-bit records and the given data section.
 function encodeControl(type, size, payload = Buffer.alloc(0)) {
   assert(size < 29);
   const control =
@@ -82,7 +82,7 @@ function encodeMap(entries) {
   ]);
 }
 
-function buildDatabase(nodes, data) {
+function buildDatabase(nodes, data, ipVersion = 4) {
   const nodeCount = nodes.length;
   const tree = Buffer.concat(
     nodes.flat().map((record) => {
@@ -94,7 +94,7 @@ function buildDatabase(nodes, data) {
   const metadata = encodeMap([
     ['node_count', encodeUint(6, nodeCount)],
     ['record_size', encodeUint(5, 24)],
-    ['ip_version', encodeUint(5, 4)],
+    ['ip_version', encodeUint(5, ipVersion)],
     ['database_type', encodeString('Test')],
     ['languages', Buffer.concat([encodeControl(11, 1), encodeString('en')])],
     ['binary_format_major_version', encodeUint(5, 2)],
@@ -413,6 +413,34 @@ test('a search tree deeper than the address raises a database error', async () =
         () => reader.getMany(['128.0.0.1', '0.0.0.0']),
         badDataError
       );
+    }
+  );
+});
+
+test('network iteration over shared search tree nodes raises a database error', async () => {
+  // Both records of each node point to the next node, so 24 nodes give 2^24
+  // paths. That is above the limit of 2^20 visits, but few enough that this
+  // test fails instead of hanging if the limit is missing.
+  const nodeCount = 24;
+  const nodes = [];
+  for (let node = 1; node <= nodeCount; node += 1) {
+    nodes.push([node, node]);
+  }
+  await withBufferAndMmapReaders(
+    buildDatabase(nodes, goodRecord, 6),
+    (reader) => {
+      const cidr = '2000::/3';
+      const iterators = {
+        networks: reader.networks(),
+        within: reader.within(cidr),
+        networksPath: reader.networksPath(['a']),
+        withinPath: reader.withinPath(cidr, ['a']),
+        networkPages: reader.networkPages({ pageSize: 1 }),
+        withinPages: reader.withinPages(cidr, { pageSize: 1 }),
+      };
+      for (const [name, iterator] of Object.entries(iterators)) {
+        assert.throws(() => iterator.next(), badDataError, name);
+      }
     }
   );
 });
