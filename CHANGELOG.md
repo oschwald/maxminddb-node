@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of holding them until the call returns, which makes large uncached
   batches faster and lowers their memory use.
 - Updated the `maxminddb` crate to 0.34.1. It rejects some corrupt databases
-  that 0.33.0 read, so these now raise the bad-data error:
+  that 0.32.0 read, so these now raise the bad-data error:
   - Opening a database whose metadata `description` map repeats a language
     key. Previously the last description was kept.
   - Looking up an address whose search uses every address bit without
@@ -75,6 +75,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Databases that omit the optional `languages` metadata key now open, with an
   empty `metadata.languages` array. Previously they failed with the bad-data
   error.
+- `networks()`, `within()`, and the other network iterators no longer leave out
+  IPv6 networks that share a data record with the start of the IPv4 subtree.
+  With `includeNetworksWithoutData: true`, they also no longer leave out
+  networks without data that share its marker for no data.
+- Data pointers of four bytes with the control bytes 0x3D to 0x3F are now read
+  correctly. Previously they could return a wrong value without an error, or
+  raise the bad-data error.
 - A small corrupt database can no longer block the event loop without end in
   `networks()`, `within()`, `networksPath()`, `withinPath()`, `networkPages()`,
   or `withinPages()`. An iterator now throws the bad-data error after it visits
