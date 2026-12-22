@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## [0.6.0] - 2026-12-22
 
 ### Added
 
@@ -76,9 +76,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   empty `metadata.languages` array. Previously they failed with the bad-data
   error.
 - `networks()`, `within()`, and the other network iterators no longer leave out
-  IPv6 networks that share a data record with the start of the IPv4 subtree.
-  With `includeNetworksWithoutData: true`, they also no longer leave out
-  networks without data that share its marker for no data.
+  IPv6 networks when one data record covers all IPv4 addresses and those
+  networks share it. With `includeNetworksWithoutData: true`, the same applies
+  if all IPv4 addresses have no data.
 - Data pointers of four bytes with the control bytes 0x3D to 0x3F are now read
   correctly. Previously they could return a wrong value without an error, or
   raise the bad-data error.
@@ -358,6 +358,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added Rust formatting, `cargo check`, clippy, TypeScript, Node test, npm pack,
   and packed-package smoke-test validation.
 
+[0.6.0]: https://github.com/oschwald/maxminddb-node/releases/tag/v0.6.0
+[0.5.0]: https://github.com/oschwald/maxminddb-node/releases/tag/v0.5.0
 [0.4.0]: https://github.com/oschwald/maxminddb-node/releases/tag/v0.4.0
 [0.3.1]: https://github.com/oschwald/maxminddb-node/releases/tag/v0.3.1
 [0.3.0]: https://github.com/oschwald/maxminddb-node/releases/tag/v0.3.0
