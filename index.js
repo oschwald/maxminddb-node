@@ -324,7 +324,7 @@ class NetworkIterator {
     }
 
     if (this._index >= this._page.length) {
-      this._page = this._readNativePage(this._pageSize);
+      this._page = this._readNativePage(this._pageSize, []);
       this._index = 0;
       if (this._done) {
         return { done: true, value: undefined };
@@ -342,26 +342,12 @@ class NetworkIterator {
       return [];
     }
 
-    if (this._index >= this._page.length) {
-      this._page = [];
-      this._index = 0;
-      return this._readNativePage(pageSize);
+    const page = this._page.slice(this._index, this._index + pageSize);
+    if (page.length === pageSize) {
+      this._index += pageSize;
+      return page;
     }
-
-    const page = [];
-    while (page.length < pageSize && this._index < this._page.length) {
-      page.push(this._page[this._index]);
-      this._index += 1;
-    }
-
-    if (page.length < pageSize) {
-      const nativePage = this._readNativePage(pageSize - page.length);
-      for (const record of nativePage) {
-        page.push(record);
-      }
-    }
-
-    return page;
+    return this._readNativePage(pageSize, page);
   }
 
   *pages(pageSize = this._pageSize) {
@@ -379,9 +365,26 @@ class NetworkIterator {
     }
   }
 
-  _readNativePage(pageSize) {
+  // Reads networks after the buffered records until the page has pageSize
+  // entries.
+  _readNativePage(pageSize, buffered) {
     try {
-      const page = this._cursor.nextPage(pageSize);
+      // V8 can stop this code after each native call. Keep the unfinished page
+      // buffered, so that its records are not lost if the thread then goes on,
+      // as it does after a vm timeout.
+      this._page = buffered;
+      this._index = 0;
+      const page = this._cursor.nextPage(
+        pageSize,
+        buffered.length > 0 ? buffered : undefined
+      );
+      this._page = page;
+      // The native call returns early during a long search, so that
+      // worker.terminate() can stop the thread here.
+      while (page.length < pageSize && this._isPaused()) {
+        this._cursor.resumePage(pageSize, page);
+      }
+      this._page = [];
       if (page.length === 0) {
         this.close();
       }
@@ -390,6 +393,16 @@ class NetworkIterator {
       this.close();
       throw error;
     }
+  }
+
+  // This is a function because V8 checks for termination when it enters one.
+  _isPaused() {
+    const paused = this._cursor.paused;
+    if (typeof paused !== 'boolean') {
+      // Native calls fail while the thread stops. The page is not complete.
+      throw new Error('Network iteration was interrupted');
+    }
+    return paused;
   }
 
   close() {

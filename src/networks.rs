@@ -9,7 +9,7 @@ use crate::{
 };
 use arrayvec::ArrayString;
 use maxminddb::{
-    LookupResult, MaxMindDbError, Mmap, Reader as MaxMindReader, Within, WithinOptions,
+    LookupResult, MaxMindDbError, Mmap, Reader as MaxMindReader, Within, WithinOptions, WithinStep,
 };
 use napi::{
     bindgen_prelude::{Array, Env, ToNapiValue, Unknown},
@@ -17,6 +17,14 @@ use napi::{
 };
 use rustc_hash::FxHashMap;
 use std::fmt::Write;
+
+/// Search tree nodes that one step can visit before it pauses. The search for a
+/// network in an ordinary database rarely needs this many.
+const STEP_BUDGET: u64 = 256;
+
+/// Pauses after which `nextPage()` returns to JavaScript. Together they are
+/// about a million visits, which take a few milliseconds.
+const PAUSES_PER_CALL: u32 = 4096;
 
 pub(crate) enum NetworkIter<'de> {
     Mmap(Within<'de, Mmap>),
@@ -49,57 +57,68 @@ impl<'de> NetworkIter<'de> {
         within_iter(reader, cidr, options).map(Self::Memory)
     }
 
-    fn next_record_to_js<'env>(
+    fn step_to_js<'env>(
         &mut self,
         env: &'env Env,
         guard: &JsDecodeEnvGuard<'_>,
-        records_by_offset: &mut Option<PageRecords<'env>>,
+        page: &Array<'env>,
+        shared_records: &mut Option<PageRecords>,
         path: Option<&[maxminddb::PathElement<'_>]>,
-    ) -> Result<Option<Unknown<'env>>> {
+    ) -> Result<Step<'env>> {
         dispatch_network_iter!(self, iter => {
-            iter.next()
-                .map(|result| network_lookup_to_js(env, result, guard, records_by_offset, path))
-                .transpose()
+            Ok(match iter.next_with_budget(STEP_BUDGET).map_err(lookup_error)? {
+                WithinStep::Item(lookup) => Step::Record(network_lookup_to_js(
+                    env,
+                    &lookup,
+                    guard,
+                    page,
+                    shared_records,
+                    path,
+                )?),
+                WithinStep::Paused => Step::Paused,
+                WithinStep::Done => Step::Done,
+            })
         })
     }
 }
 
-/// Records decoded earlier in the current page, keyed by data-section offset,
-/// so networks that share a record also share one JavaScript value.
+enum Step<'env> {
+    Record(Unknown<'env>),
+    Paused,
+    Done,
+}
+
+/// Why a page has no more records.
+pub(crate) enum PageEnd {
+    /// The page reached its size limit.
+    Full,
+    /// The search used its budget. The next call continues it.
+    Paused,
+    /// There are no more networks.
+    Done,
+}
+
+/// Finds records decoded earlier in the current page, so networks that share a
+/// record also share one JavaScript value.
 ///
 /// Networks are converted inside short-lived handle scopes, so a record's
-/// handle does not outlive the scope that decoded it. The records are therefore
-/// kept alive in `values`, a JavaScript array created outside those scopes,
-/// and `indexes` maps each offset to the record's position in it.
-pub(crate) struct PageRecords<'env> {
-    indexes: FxHashMap<usize, u32>,
-    values: Array<'env>,
-}
+/// handle does not outlive the scope that decoded it. The page keeps the records
+/// alive instead. This maps each data-section offset to the first page entry
+/// with that record. It is kept while a page is paused.
+#[derive(Default)]
+pub(crate) struct PageRecords(FxHashMap<usize, u32>);
 
-impl<'env> PageRecords<'env> {
-    fn new(env: &'env Env) -> Result<Self> {
-        Ok(Self {
-            indexes: FxHashMap::default(),
-            values: env.create_array(0)?,
-        })
-    }
-
-    fn get(&self, offset: usize) -> Result<Option<Unknown<'env>>> {
-        let Some(&index) = self.indexes.get(&offset) else {
+impl PageRecords {
+    fn get<'env>(&self, page: &Array<'env>, offset: usize) -> Result<Option<Unknown<'env>>> {
+        let Some(&index) = self.0.get(&offset) else {
             return Ok(None);
         };
-        self.values
-            .get::<Unknown<'env>>(index)?
+        page.get::<Array<'env>>(index)?
+            .map(|pair| pair.get::<Unknown<'env>>(1))
+            .transpose()?
+            .flatten()
             .map(Some)
-            .ok_or_else(|| napi_error("cached network record is missing"))
-    }
-
-    fn insert(&mut self, offset: usize, record: Unknown<'env>) -> Result<()> {
-        let index = u32::try_from(self.indexes.len())
-            .map_err(|_| napi_error("page record count exceeds u32 range"))?;
-        self.values.set(index, record)?;
-        self.indexes.insert(offset, index);
-        Ok(())
+            .ok_or_else(|| napi_error("shared network record is missing"))
     }
 }
 
@@ -116,74 +135,80 @@ fn within_iter<'de, S: AsRef<[u8]>>(
 
 fn network_lookup_to_js<'env, 'de, S: AsRef<[u8]>>(
     env: &'env Env,
-    result: std::result::Result<LookupResult<'de, S>, MaxMindDbError>,
+    lookup: &LookupResult<'de, S>,
     guard: &JsDecodeEnvGuard<'_>,
-    records_by_offset: &mut Option<PageRecords<'env>>,
+    page: &Array<'env>,
+    shared_records: &mut Option<PageRecords>,
     path: Option<&[maxminddb::PathElement<'_>]>,
 ) -> Result<Unknown<'env>> {
-    let lookup = result.map_err(lookup_error)?;
     let network = lookup.network().map_err(lookup_error)?;
     let mut network_string = ArrayString::<64>::new();
     write!(&mut network_string, "{network}")
         .map_err(|_| napi_error("network string exceeds expected length"))?;
     let network = string_bytes_to_js(env, network_string.as_bytes())?;
-    let record = if let (Some(records_by_offset), Some(offset)) =
-        (records_by_offset.as_mut(), lookup.offset())
-    {
-        if let Some(record) = records_by_offset.get(offset)? {
-            record
+    let record =
+        if let (Some(shared_records), Some(offset)) = (shared_records.as_mut(), lookup.offset()) {
+            if let Some(record) = shared_records.get(page, offset)? {
+                record
+            } else {
+                let record = network_record_to_js(env, lookup, guard, path)?;
+                // The caller appends this network to the page.
+                shared_records.0.insert(offset, page.len());
+                record
+            }
         } else {
-            let record = network_record_to_js(env, &lookup, guard, path)?;
-            records_by_offset.insert(offset, record)?;
-            record
-        }
-    } else {
-        network_record_to_js(env, &lookup, guard, path)?
-    };
+            network_record_to_js(env, lookup, guard, path)?
+        };
     let mut pair = env.create_array(2)?;
     pair.set(0, network)?;
     pair.set(1, record)?;
     pair.into_unknown(env)
 }
 
+/// Appends networks to `page` until it has `limit` entries, a long search
+/// pauses, or there are no more networks.
 pub(crate) fn collect_next_networks_page_to_js<'env, 'de>(
     env: &'env Env,
     iter: &mut NetworkIter<'de>,
-    limit: usize,
+    page: &mut Array<'env>,
+    limit: u32,
     property_names: &mut PropertyNameCache,
-    cache_records: bool,
+    shared_records: &mut Option<PageRecords>,
     path: Option<&[maxminddb::PathElement<'_>]>,
-) -> Result<(Unknown<'env>, bool)> {
-    let mut records = env.create_array(0)?;
-    let mut records_by_offset = cache_records.then(|| PageRecords::new(env)).transpose()?;
+) -> Result<PageEnd> {
     let guard = JsDecodeEnvGuard::enter(env.raw(), property_names);
-    let mut count: u32 = 0;
-    let mut remaining = limit;
-    let mut exhausted = false;
+    let mut count = page.len();
+    let mut pauses = 0;
+    let mut end = None;
     // Release the handles of converted networks once their pairs are stored in
-    // `records`, so large pages do not keep every intermediate handle alive
+    // `page`, so large pages do not keep every intermediate handle alive
     // until the call returns.
-    while remaining > 0 && !exhausted {
-        let chunk = remaining.min(VALUES_PER_HANDLE_SCOPE);
-        remaining -= chunk;
+    while count < limit && end.is_none() {
+        let chunk_end = limit.min(count.saturating_add(VALUES_PER_HANDLE_SCOPE as u32));
         env.run_in_scope(|| {
-            for _ in 0..chunk {
-                let Some(record) =
-                    iter.next_record_to_js(env, &guard, &mut records_by_offset, path)?
-                else {
-                    exhausted = true;
-                    break;
-                };
-                records.set(count, record)?;
-                count = count
-                    .checked_add(1)
-                    .ok_or_else(|| napi_error("page size exceeds u32 range"))?;
+            while count < chunk_end {
+                match iter.step_to_js(env, &guard, page, shared_records, path)? {
+                    Step::Record(record) => {
+                        page.set(count, record)?;
+                        count += 1;
+                    }
+                    Step::Paused => {
+                        pauses += 1;
+                        if pauses == PAUSES_PER_CALL {
+                            end = Some(PageEnd::Paused);
+                            break;
+                        }
+                    }
+                    Step::Done => {
+                        end = Some(PageEnd::Done);
+                        break;
+                    }
+                }
             }
             Ok(())
         })?;
     }
-    let is_empty = count == 0;
-    Ok((records.into_unknown(env)?, is_empty))
+    Ok(end.unwrap_or(PageEnd::Full))
 }
 
 fn network_record_to_js<'env, S: AsRef<[u8]>>(

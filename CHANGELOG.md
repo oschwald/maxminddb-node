@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Updated the `maxminddb` crate from 0.34.1 to 0.35.0.
 
+### Fixed
+
+- `worker.terminate()` can now stop a long search for the next network, which a
+  corrupt database can cause. It previously waited until the search ended. The
+  search still blocks the event loop of its own thread.
+
 ## [0.6.0] - 2026-12-22
 
 ### Added

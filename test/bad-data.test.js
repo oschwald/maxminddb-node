@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const vm = require('node:vm');
 const { Worker } = require('node:worker_threads');
 
 const maxmind = require('..');
@@ -82,9 +83,9 @@ function encodeMap(entries) {
   ]);
 }
 
-function buildDatabase(nodes, data, ipVersion = 4) {
-  const nodeCount = nodes.length;
-  const tree = Buffer.concat(
+// Unused nodes pad the tree to nodeCount.
+function buildDatabase(nodes, data, ipVersion = 4, nodeCount = nodes.length) {
+  const usedTree = Buffer.concat(
     nodes.flat().map((record) => {
       const bytes = Buffer.alloc(3);
       bytes.writeUIntBE(record, 0, 3);
@@ -103,7 +104,8 @@ function buildDatabase(nodes, data, ipVersion = 4) {
     ['description', encodeMap([['en', encodeString('Test')]])],
   ]);
   return Buffer.concat([
-    tree,
+    usedTree,
+    Buffer.alloc((nodeCount - nodes.length) * 6),
     Buffer.alloc(16),
     data,
     Buffer.from('\xab\xcd\xefMaxMind.com', 'latin1'),
@@ -120,6 +122,31 @@ function buildDatabaseWithRecord(record) {
     [[dataPointer(goodRecord.length), dataPointer(0)]],
     Buffer.concat([goodRecord, record])
   );
+}
+
+// An IPv4 database with 2^resultBits networks that are far apart. The search
+// for each one visits 2^searchBits nodes. Each network is the upper half of its
+// /resultBits and holds goodRecord.
+function buildLongSearchDatabase(resultBits, searchBits) {
+  // Pad the tree so that the limit of 128 visits per node allows all of them.
+  const nodeCount = 2 ** (resultBits + searchBits - 7) + 2 ** resultBits + 32;
+  // A full tree of resultBits levels, whose leaves share the next node.
+  const search = 2 ** resultBits - 1;
+  const nodes = [];
+  for (let node = 0; node < search; node += 1) {
+    nodes.push([
+      Math.min(2 * node + 1, search),
+      Math.min(2 * node + 2, search),
+    ]);
+  }
+  // That node has the record on the right, and a search without a result on
+  // the left. Each node of the search has the next node on both sides.
+  nodes.push([search + 1, nodeCount + 16]);
+  while (nodes.length < search + searchBits - 1) {
+    nodes.push([nodes.length + 1, nodes.length + 1]);
+  }
+  nodes.push([nodeCount, nodeCount]);
+  return buildDatabase(nodes, goodRecord, 4, nodeCount);
 }
 
 // Runs check against a buffer reader and an mmap reader of the database.
@@ -443,6 +470,137 @@ test('network iteration over shared search tree nodes raises a database error', 
       }
     }
   );
+});
+
+test('a long search returns to JavaScript and keeps its position', async () => {
+  // Each of the four networks takes 2^21 visits, more than one native call
+  // allows. The cursor checks this directly, since the wrapper hides it.
+  await withBufferAndMmapReaders(buildLongSearchDatabase(2, 21), (reader) => {
+    const cursor = reader.networks()._cursor;
+    assert.deepEqual(cursor.nextPage(1), []);
+    assert.equal(cursor.paused, true);
+    cursor.close();
+    assert.equal(cursor.paused, false);
+    assert.deepEqual(cursor.nextPage(1), []);
+
+    const networks = ['32.0.0.0/3', '96.0.0.0/3', '160.0.0.0/3', '224.0.0.0/3'];
+    const expected = networks.map((network) => [network, { a: 'b' }]);
+    assert.deepEqual([...reader.networks()], expected);
+    assert.deepEqual(
+      [...reader.networkPages({ pageSize: 3 })],
+      [expected.slice(0, 3), expected.slice(3)]
+    );
+    // Networks in one page share their record, also across native calls.
+    const page = reader.networks().nextPage(4);
+    assert.equal(new Set(page.map(([, record]) => record)).size, 1);
+    assert.deepEqual(
+      [...reader.withinPath('128.0.0.0/1', ['a'], { pageSize: 1 })],
+      networks.slice(2).map((network) => [network, 'b'])
+    );
+  });
+});
+
+// Reads one page in a worker that is terminated during the read. Returns what
+// the worker's code saw after the read, and how long terminate() took.
+async function terminateDuringRead(database, read) {
+  const lengthAfterRead = new Int32Array(new SharedArrayBuffer(4)).fill(-1);
+  const worker = new Worker(
+    `
+    const { parentPort, workerData } = require('node:worker_threads');
+    const maxmind = require(workerData.indexPath);
+
+    const reader = new maxmind.Reader(Buffer.from(workerData.database));
+    const iterator = reader.networks();
+    parentPort.postMessage('ready');
+    const result = ${read};
+    workerData.lengthAfterRead[0] = result.length ?? 1;
+    `,
+    {
+      eval: true,
+      workerData: {
+        indexPath: path.resolve(__dirname, '..'),
+        database,
+        lengthAfterRead,
+      },
+    }
+  );
+  await new Promise((resolve, reject) => {
+    worker.on('error', reject);
+    worker.on('message', resolve);
+  });
+  // Let the worker enter the search.
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  const start = performance.now();
+  await worker.terminate();
+  return [lengthAfterRead[0], performance.now() - start];
+}
+
+test('worker.terminate() stops a long search', async () => {
+  // The search visits 2^29 nodes, which takes seconds.
+  const database = buildLongSearchDatabase(0, 29);
+  const [length, elapsed] = await terminateDuringRead(
+    database,
+    'iterator.nextPage(1)'
+  );
+  assert.equal(length, -1);
+  assert(elapsed < 1000, `terminate() took ${elapsed} ms`);
+});
+
+test('worker.terminate() does not expose an unfinished page', async () => {
+  // Each of the 1,024 searches visits 2^19 nodes, so the page is partly filled
+  // when the worker stops.
+  const database = buildLongSearchDatabase(10, 19);
+  for (const read of ['iterator.nextPage(1024)', 'iterator.next()']) {
+    const [length] = await terminateDuringRead(database, read);
+    assert.equal(length, -1, read);
+  }
+});
+
+test('iteration continues after a vm timeout', () => {
+  // Each of the 64 searches visits 2^20 nodes, so reading them all takes much
+  // longer than the timeout.
+  const reader = new maxmind.Reader(buildLongSearchDatabase(6, 20));
+  const expected = Array.from(reader.networks(), ([network]) => network);
+  assert.equal(expected.length, 64);
+
+  const reads = {
+    next: (iterator) => {
+      const { done, value } = iterator.next();
+      return done ? [] : [value];
+    },
+    nextPage: (iterator) => iterator.nextPage(48),
+  };
+  for (const [name, read] of Object.entries(reads)) {
+    const iterator = reader.networks();
+    const records = [];
+    // This runs outside the vm context, but the timeout still applies. V8 can
+    // stop the loop only before it reads and after it stores the records.
+    const readAll = () => {
+      for (let count = -1; count !== records.length; ) {
+        count = records.length;
+        records.push(...read(iterator));
+      }
+      return true;
+    };
+    const context = vm.createContext({ readAll });
+    let timeouts = 0;
+    for (let done = false; !done; ) {
+      try {
+        done = vm.runInContext('readAll()', context, { timeout: 20 });
+      } catch (error) {
+        assert.equal(error.code, 'ERR_SCRIPT_EXECUTION_TIMEOUT');
+        timeouts += 1;
+      }
+    }
+    assert(timeouts > 0, name);
+    assert.deepEqual(
+      records.map(([network]) => network),
+      expected,
+      name
+    );
+  }
+  reader.close();
 });
 
 test('map keys stored as bytes raise a database error', async () => {

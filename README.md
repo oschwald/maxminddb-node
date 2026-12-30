@@ -155,11 +155,11 @@ For large network walks, use `networkPages()`, `withinPages()`, or
 than once per network.
 
 On a corrupt database, even a small one, one iterator step can block the event
-loop for many seconds or run out of memory. Nothing in the process can
-interrupt it, and `worker.terminate()` waits for it to finish. One step decodes
-up to `pageSize` records (1000 by default), so a small `pageSize` lowers the
-decoding work and memory use. It does not limit the time to find the first
-record. If you do not trust the file, iterate in a child process with a timeout.
+loop for many seconds or run out of memory. One step decodes up to `pageSize`
+records (1000 by default), so a small `pageSize` lowers the decoding work and
+memory use. It does not limit the time to find the first record. In a worker
+thread, `worker.terminate()` can stop the step. If you do not trust the file,
+iterate in a child process with a timeout.
 
 ## Open Modes
 
