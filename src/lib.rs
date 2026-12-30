@@ -16,7 +16,9 @@ use crate::{
     errors::{invalid_arg, lookup_error, napi_error, open_error, FileError, OpenError, OpenResult},
     ip::{parse_js_ip, parse_network, prefix_len_for_lookup},
     metadata::metadata_to_js,
-    networks::{collect_next_networks_page_to_js, make_within_options, NetworkIter},
+    networks::{
+        collect_next_networks_page_to_js, make_within_options, NetworkIter, PageEnd, PageRecords,
+    },
     paths::{compiled_path, parse_path, path_elements_from_owned, OwnedPathElement, PathElements},
 };
 use maxminddb::{MaxMindDbError, Mmap, Reader as MaxMindReader, WithinOptions};
@@ -356,8 +358,10 @@ struct NativeReaderState {
 #[napi(js_name = "NativeNetworkCursor")]
 pub struct NativeNetworkCursor {
     iter: Option<NetworkCursorCell>,
+    paused: bool,
     property_names: PropertyNameCache,
     cache_records: bool,
+    shared_records: Option<PageRecords>,
     path: Option<Vec<OwnedPathElement>>,
 }
 
@@ -369,36 +373,76 @@ impl Drop for NativeNetworkCursor {
 
 #[napi]
 impl NativeNetworkCursor {
+    /// Appends networks to `page`, or to a new page, until it has `limit`
+    /// entries. Adds nothing at the end.
+    ///
+    /// A long search returns early and sets `paused`. The caller must then call
+    /// `resumePage` with the same page, which gets the rest.
     #[napi(js_name = "nextPage")]
-    pub fn next_page<'env>(&mut self, env: &'env Env, limit: u32) -> Result<Unknown<'env>> {
+    pub fn next_page<'env>(
+        &mut self,
+        env: &'env Env,
+        limit: u32,
+        page: Option<Array<'env>>,
+    ) -> Result<Array<'env>> {
+        // The indexes are only valid for the page that they were made for.
+        self.shared_records = self.cache_records.then(PageRecords::default);
+        let page = match page {
+            Some(page) => page,
+            None => env.create_array(0)?,
+        };
+        self.resume_page(env, limit, page)
+    }
+
+    /// Continues a page that `nextPage` left unfinished.
+    #[napi(js_name = "resumePage")]
+    pub fn resume_page<'env>(
+        &mut self,
+        env: &'env Env,
+        limit: u32,
+        mut page: Array<'env>,
+    ) -> Result<Array<'env>> {
         if limit == 0 {
             return Err(invalid_arg("page size should be a positive 32-bit integer"));
         }
 
+        self.paused = false;
         let path_elements = self.path.as_deref().map(path_elements_from_owned);
         let Some(iter) = self.iter.as_mut() else {
-            return Array::from_vec(env, Vec::<Unknown<'env>>::new())?.into_unknown(env);
+            return Ok(page);
         };
-        let (page, is_empty) = iter.with_dependent_mut(|_reader, iter| {
+        let end = iter.with_dependent_mut(|_reader, iter| {
             collect_next_networks_page_to_js(
                 env,
                 iter,
-                limit as usize,
+                &mut page,
+                limit,
                 &mut self.property_names,
-                self.cache_records,
+                &mut self.shared_records,
                 path_elements.as_deref(),
             )
         })?;
-        if is_empty {
+        self.paused = matches!(end, PageEnd::Paused);
+        if !self.paused {
+            self.shared_records = None;
+        }
+        if matches!(end, PageEnd::Done) {
             self.iter = None;
         }
         Ok(page)
     }
 
+    /// True if a long search left the last page unfinished.
+    #[napi(getter)]
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
     #[napi]
-    pub fn close(&mut self) -> Result<()> {
+    pub fn close(&mut self) {
         self.iter = None;
-        Ok(())
+        self.paused = false;
+        self.shared_records = None;
     }
 }
 
@@ -714,8 +758,10 @@ impl NativeReader {
             .map_err(lookup_error)?;
         Ok(NativeNetworkCursor {
             iter: Some(iter),
+            paused: false,
             property_names: PropertyNameCache::new(),
             cache_records: state.cache.is_some(),
+            shared_records: None,
             path,
         })
     }
